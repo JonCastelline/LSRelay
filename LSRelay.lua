@@ -11,11 +11,13 @@ local res = require('resources')
 local extdata = require('extdata')
 local config = require('config')
 local socket = require('socket')
+local bit = require('bit')
 
 -- Default addon configuration
 local defaults = {
     tcp_host = 'dads.homepokerleague.com',
-    tcp_port = 45124,
+    tcp_port = 80,
+    use_websocket = true,
     relay_tells = true,
     relay_gm = true,
     gm_unload_addons = 'trust,react,cureplease,autoinvite',
@@ -28,9 +30,12 @@ local settings = config.load(defaults)
 -- State variables
 local client = nil
 local is_connected = false
+local conn_state = 'disconnected' -- 'disconnected', 'connecting', 'ws_handshake', 'connected'
+local connect_started_at = 0
 local last_connect_attempt = 0
-local connect_retry_interval = 3.0
+local connect_retry_interval = 5.0
 local read_buffer = ""
+local ws_frag_buf = ""
 
 -- Queue for rate-limiting incoming Discord messages into FFXI chat
 local chat_queue = {}
@@ -206,6 +211,100 @@ end
 
 local flush_outgoing_queue -- forward declaration
 
+local B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+local function b64_encode(data)
+    local out = {}
+    local n = #data
+    for i = 1, n, 3 do
+        local b1 = data:byte(i)
+        local b2 = (i + 1 <= n) and data:byte(i + 1) or 0
+        local b3 = (i + 2 <= n) and data:byte(i + 2) or 0
+        local triple = b1 * 65536 + b2 * 256 + b3
+        out[#out + 1] = B64_CHARS:sub(math.floor(triple / 262144) % 64 + 1, math.floor(triple / 262144) % 64 + 1)
+        out[#out + 1] = B64_CHARS:sub(math.floor(triple / 4096) % 64 + 1, math.floor(triple / 4096) % 64 + 1)
+        out[#out + 1] = (i + 1 <= n) and B64_CHARS:sub(math.floor(triple / 64) % 64 + 1, math.floor(triple / 64) % 64 + 1) or '='
+        out[#out + 1] = (i + 2 <= n) and B64_CHARS:sub(triple % 64 + 1, triple % 64 + 1) or '='
+    end
+    return table.concat(out)
+end
+
+local function ws_encode_frame(opcode, payload)
+    payload = payload or ''
+    local len = #payload
+    local header = { string.char(0x80 + (opcode % 16)) }
+    if len < 126 then
+        header[#header + 1] = string.char(0x80 + len)
+    elseif len < 65536 then
+        header[#header + 1] = string.char(0x80 + 126, math.floor(len / 256) % 256, len % 256)
+    else
+        local b = {}
+        local rem = len
+        for idx = 8, 1, -1 do
+            b[idx] = rem % 256
+            rem = math.floor(rem / 256)
+        end
+        header[#header + 1] = string.char(0x80 + 127, unpack(b))
+    end
+
+    local m1 = math.random(0, 255)
+    local m2 = math.random(0, 255)
+    local m3 = math.random(0, 255)
+    local m4 = math.random(0, 255)
+    local mask = { m1, m2, m3, m4 }
+    header[#header + 1] = string.char(m1, m2, m3, m4)
+
+    local masked = {}
+    for i = 1, len do
+        masked[i] = string.char(bit.bxor(payload:byte(i), mask[(i - 1) % 4 + 1]))
+    end
+    return table.concat(header) .. table.concat(masked)
+end
+
+local function ws_decode_frame(buf)
+    if #buf < 2 then return nil end
+    local b1, b2 = buf:byte(1, 2)
+    local fin = bit.band(b1, 0x80) ~= 0
+    local opcode = bit.band(b1, 0x0F)
+    local masked = bit.band(b2, 0x80) ~= 0
+    local len = bit.band(b2, 0x7F)
+    local pos = 3
+
+    if len == 126 then
+        if #buf < pos + 1 then return nil end
+        local h, l = buf:byte(pos, pos + 1)
+        len = h * 256 + l
+        pos = pos + 2
+    elseif len == 127 then
+        if #buf < pos + 7 then return nil end
+        len = 0
+        for i = 0, 7 do
+            len = len * 256 + buf:byte(pos + i)
+        end
+        pos = pos + 8
+    end
+
+    local mask_key = nil
+    if masked then
+        if #buf < pos + 3 then return nil end
+        mask_key = { buf:byte(pos, pos + 3) }
+        pos = pos + 4
+    end
+
+    if #buf < pos + len - 1 then return nil end
+    local payload = buf:sub(pos, pos + len - 1)
+    local rest = buf:sub(pos + len)
+
+    if mask_key and len > 0 then
+        local out = {}
+        for i = 1, len do
+            out[i] = string.char(bit.bxor(payload:byte(i), mask_key[(i - 1) % 4 + 1]))
+        end
+        payload = table.concat(out)
+    end
+
+    return fin, opcode, payload, rest
+end
+
 local function send_payload(payload, can_queue)
     if can_queue == nil then can_queue = true end
 
@@ -218,7 +317,7 @@ local function send_payload(payload, can_queue)
             if settings.debug then
                 print_msg('Buffered outgoing ' .. tostring(payload.type) .. ' (' .. #outgoing_queue .. ' queued).')
             end
-            if not is_connected and (os.clock() - last_connect_attempt) >= connect_retry_interval then
+            if not is_connected and conn_state == 'disconnected' and (os.clock() - last_connect_attempt) >= connect_retry_interval then
                 try_connect()
             end
         end
@@ -236,16 +335,19 @@ local function send_payload(payload, can_queue)
     if settings.debug and payload.type ~= 'ping' then
         print_msg('Sending: ' .. json_str:gsub('\n', ''))
     end
-    
+
+    local wire_data = settings.use_websocket and ws_encode_frame(0x1, json_str) or json_str
+
     -- Give send a 100ms window so it never drops on Windows sockets
     client:settimeout(0.1)
-    local sent, err = client:send(json_str)
+    local sent, err = client:send(wire_data)
     client:settimeout(0)
-    
+
     if not sent then
         print_error('Send failed: ' .. tostring(err))
         if err == 'closed' then
             is_connected = false
+            conn_state = 'disconnected'
             pcall(function() client:close() end)
             client = nil
         end
@@ -279,9 +381,64 @@ local function disconnect()
             print_msg('Disconnected from Hub.')
         end
     end
+    conn_state = 'disconnected'
     read_buffer = ""
+    ws_frag_buf = ""
     chat_queue = {}
     outgoing_queue = {}
+end
+
+local function on_connected()
+    if not client then return end
+    client:settimeout(0)
+    is_connected = true
+    conn_state = 'connected'
+    last_traffic_time = os.clock()
+    print_msg('Connected to Hub')
+    local player = windower.ffxi.get_player()
+    local player_name = player and player.name or 'Unknown'
+    local server_name = get_server_name()
+    send_payload({
+        type = 'hello',
+        player = player_name,
+        server = server_name
+    })
+    flush_outgoing_queue()
+end
+
+local function start_ws_handshake()
+    if not client then return end
+    local raw_key = {}
+    for i = 1, 16 do
+        raw_key[i] = string.char(math.random(0, 255))
+    end
+    local ws_key = b64_encode(table.concat(raw_key))
+    local host_hdr = settings.tcp_host
+    if settings.tcp_port ~= 80 then
+        host_hdr = host_hdr .. ':' .. tostring(settings.tcp_port)
+    end
+    local req = table.concat({
+        'GET / HTTP/1.1',
+        'Host: ' .. host_hdr,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        'Sec-WebSocket-Key: ' .. ws_key,
+        'Sec-WebSocket-Version: 13',
+        '',
+        ''
+    }, '\r\n')
+    client:settimeout(0.1)
+    local sent, err = client:send(req)
+    client:settimeout(0)
+    if not sent then
+        if settings.debug then
+            print_error('WebSocket handshake send failed: ' .. tostring(err))
+        end
+        disconnect()
+        return
+    end
+    conn_state = 'ws_handshake'
+    read_buffer = ""
 end
 
 local function try_connect()
@@ -299,7 +456,7 @@ local function try_connect()
     disconnect()
 
     if settings.debug then
-        print_msg('Connecting to Hub at ' .. settings.tcp_host .. ':' .. settings.tcp_port .. '...')
+        print_msg('Connecting to Hub at ' .. settings.tcp_host .. ':' .. settings.tcp_port .. (settings.use_websocket and ' (WS)...' or ' (TCP)...'))
     end
     local sock, err = socket.tcp()
     if not sock then
@@ -308,23 +465,21 @@ local function try_connect()
     end
 
     sock:setoption('tcp-nodelay', true)
-    sock:settimeout(0.5)
+    sock:settimeout(0)
     local res, conn_err = sock:connect(settings.tcp_host, settings.tcp_port)
 
     if res == 1 or conn_err == 'already connected' then
-        sock:settimeout(0)
         client = sock
-        is_connected = true
-        print_msg('Connected to Hub')
-        local player = windower.ffxi.get_player()
-        local player_name = player and player.name or 'Unknown'
-        local server_name = get_server_name()
-        send_payload({
-            type = 'hello',
-            player = player_name,
-            server = server_name
-        })
-        flush_outgoing_queue()
+        connect_started_at = os.clock()
+        if settings.use_websocket then
+            start_ws_handshake()
+        else
+            on_connected()
+        end
+    elseif conn_err == 'timeout' or conn_err == 'Operation already in progress' or conn_err == 'inprogress' then
+        client = sock
+        conn_state = 'connecting'
+        connect_started_at = os.clock()
     else
         if settings.debug then
             print_error('Failed to connect: ' .. tostring(conn_err))
@@ -332,6 +487,7 @@ local function try_connect()
         sock:close()
         client = nil
         is_connected = false
+        conn_state = 'disconnected'
     end
 end
 
@@ -380,14 +536,110 @@ local function handle_incoming_server_message(line)
 end
 
 local function poll_socket()
-    if not client or not is_connected then
+    if not client or conn_state == 'disconnected' then
         if (os.clock() - last_connect_attempt) >= connect_retry_interval then
             try_connect()
         end
         return
     end
 
-    -- Read data from server line by line
+    if conn_state == 'connecting' then
+        local _, writable = socket.select(nil, { client }, 0)
+        if writable and #writable > 0 then
+            if settings.use_websocket then
+                start_ws_handshake()
+            else
+                on_connected()
+            end
+        elseif (os.clock() - connect_started_at) >= 3.0 then
+            if settings.debug then
+                print_error('Connection timed out.')
+            end
+            disconnect()
+        end
+        return
+    end
+
+    if conn_state == 'ws_handshake' then
+        local data, err, partial = client:receive(4096)
+        local chunk = data or partial
+        if chunk and #chunk > 0 then
+            read_buffer = read_buffer .. chunk
+            local hdr_end = read_buffer:find('\r\n\r\n', 1, true)
+            if hdr_end then
+                local hdrs = read_buffer:sub(1, hdr_end - 1)
+                local first_line = hdrs:match('^([^\r\n]+)') or ''
+                if first_line:find('101', 1, true) then
+                    read_buffer = read_buffer:sub(hdr_end + 4)
+                    on_connected()
+                else
+                    if settings.debug then
+                        print_error('WebSocket handshake rejected: ' .. first_line)
+                    end
+                    disconnect()
+                end
+                return
+            end
+        end
+        if err == 'closed' or (os.clock() - connect_started_at) >= 5.0 then
+            if settings.debug then
+                print_error('WebSocket handshake closed or timed out.')
+            end
+            disconnect()
+        end
+        return
+    end
+
+    if settings.use_websocket then
+        while true do
+            local data, err, partial = client:receive(4096)
+            local chunk = data or partial
+            if chunk and #chunk > 0 then
+                read_buffer = read_buffer .. chunk
+            end
+
+            local processed_any = false
+            while true do
+                local fin, opcode, payload, rest = ws_decode_frame(read_buffer)
+                if fin == nil then break end
+                read_buffer = rest
+                processed_any = true
+                if opcode == 0x8 then
+                    print_msg('Hub disconnected.')
+                    disconnect()
+                    return
+                elseif opcode == 0x9 then
+                    client:settimeout(0.1)
+                    client:send(ws_encode_frame(0xA, payload))
+                    client:settimeout(0)
+                    last_traffic_time = os.clock()
+                elseif opcode == 0xA then
+                    last_traffic_time = os.clock()
+                elseif opcode == 0x1 or opcode == 0x0 then
+                    ws_frag_buf = ws_frag_buf .. payload
+                    if fin then
+                        local full_msg = ws_frag_buf
+                        ws_frag_buf = ""
+                        for line in full_msg:gmatch('[^\r\n]+') do
+                            handle_incoming_server_message(line)
+                        end
+                    end
+                end
+            end
+
+            if err == 'closed' then
+                print_msg('Hub disconnected.')
+                disconnect()
+                return
+            end
+            if not chunk or #chunk == 0 then
+                if not processed_any then break end
+            end
+        end
+        return
+    end
+
+    -- Read raw TCP data from server line by line
     while true do
         local line, err, partial = client:receive('*l')
         local full_line = nil
@@ -674,6 +926,14 @@ windower.register_event('addon command', function(command, ...)
         settings.tcp_port = new_port
         config.save(settings)
         print_msg('Hub port set to: ' .. tostring(new_port) .. '. Reconnecting...')
+        try_connect()
+    elseif command == 'ws' then
+        local arg = args[1] and args[1]:lower()
+        if arg == 'on' then settings.use_websocket = true
+        elseif arg == 'off' then settings.use_websocket = false
+        else settings.use_websocket = not settings.use_websocket end
+        config.save(settings)
+        print_msg('WebSocket mode: ' .. (settings.use_websocket and 'ON' or 'OFF') .. '. Reconnecting...')
         try_connect()
     elseif command == 'tells' then
         local arg = args[1] and args[1]:lower()
