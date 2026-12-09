@@ -997,7 +997,7 @@ end)
 
 -- Track inventory ready (0x01D) and linkshell equip (0x0E0) packets
 windower.register_event('incoming chunk', function(id, data, modified, injected, blocked)
-    if id == 0x01D then
+    if id == 0x01D and data:byte(5) == 1 then
         inventory_ready = true
     elseif id == 0x0E0 then
         local ls_slot = data:byte(5)
