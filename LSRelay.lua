@@ -21,6 +21,7 @@ local defaults = {
     use_websocket = true,
     use_tls = true,
     client_tokens = {},
+    linkshell_slots = {},
     relay_tells = true,
     relay_gm = true,
     gm_unload_addons = 'trust,react,cureplease,autoinvite',
@@ -48,10 +49,13 @@ local chat_delay = 1.25 -- 1250ms between injected chat lines to prevent command
 
 -- Outgoing message buffer for handling disconnects/reconnects without loss
 local outgoing_queue = {}
-local max_outgoing_queue = 10
-local outgoing_queue_ttl = 15.0 -- Discard messages older than 15s
+local max_outgoing_queue = 50
+local outgoing_queue_ttl = 60.0 -- Discard messages older than 60s
 local last_traffic_time = os.clock()
 local ping_interval = 30.0 -- 30s idle keepalive ping
+local inventory_ready = true
+local recent_outgoing_packets = {}
+local packet_dedup_ttl = 10.0
 
 -- Echo suppression cache for locally injected Discord chat
 local recent_injected_chats = {}
@@ -83,33 +87,80 @@ local function get_server_name()
     return nil
 end
 
+local function get_char_slot_map(player_name)
+    if not player_name or type(settings.linkshell_slots) ~= 'table' then
+        return nil
+    end
+    return settings.linkshell_slots[player_name:lower()]
+end
+
+local function set_char_slot_mapping(player_name, bag_id, bag_slot, ls_slot)
+    if not player_name or (ls_slot ~= 1 and ls_slot ~= 2) then return end
+    if type(settings.linkshell_slots) ~= 'table' then
+        settings.linkshell_slots = {}
+    end
+    local char_key = player_name:lower()
+    if type(settings.linkshell_slots[char_key]) ~= 'table' then
+        settings.linkshell_slots[char_key] = {}
+    end
+    local map = settings.linkshell_slots[char_key]
+    local target_key = tostring(bag_id) .. ':' .. tostring(bag_slot)
+    for k, v in pairs(map) do
+        if v == ls_slot and k ~= target_key then
+            map[k] = nil
+        end
+    end
+    map[target_key] = ls_slot
+    config.save(settings)
+end
+
 -- Resolve equipped linkshell names for Slot 1 (/l) and Slot 2 (/l2)
 local function get_equipped_linkshells()
     local player = windower.ffxi.get_player()
     local ls1_name = (player and player.linkshell and type(player.linkshell) == 'string' and player.linkshell ~= '') and player.linkshell or nil
     local ls2_name = nil
 
-    -- Find Slot 2 by scanning for equipped pearls (status == 19) in equippable bags (Inventory, Satchel, Sack, Case)
+    if not inventory_ready then
+        local inv = windower.ffxi.get_items(0)
+        if not inv or not inv.count or inv.count == 0 then
+            return ls1_name, nil
+        end
+        inventory_ready = true
+    end
+
+    local slot_map = player and get_char_slot_map(player.name) or nil
+    local unmapped_pearls = {}
+
+    -- Find equipped pearls (status == 19) in equippable bags (Inventory, Satchel, Sack, Case)
     local equippable_bags = {0, 5, 6, 7}
     for _, bag_id in ipairs(equippable_bags) do
         local bag = windower.ffxi.get_items(bag_id)
         if bag and type(bag) == 'table' then
             for idx = 1, (bag.max or 80) do
                 local it = bag[idx]
-                if it and it.id and (it.id >= 512 and it.id <= 528) and (it.status == 19 or it.status == 5) then
+                if it and it.id and (it.id >= 512 and it.id <= 528) and it.status == 19 then
                     local ok, parsed = pcall(extdata.decode, it)
                     if ok and parsed and parsed.name and #parsed.name > 0 then
-                        if not ls1_name then
+                        local mapped_slot = slot_map and slot_map[tostring(bag_id) .. ':' .. tostring(idx)] or nil
+                        if mapped_slot == 1 then
                             ls1_name = parsed.name
-                        elseif parsed.name:lower() ~= ls1_name:lower() then
+                        elseif mapped_slot == 2 then
                             ls2_name = parsed.name
-                            break
+                        else
+                            table.insert(unmapped_pearls, parsed.name)
                         end
                     end
                 end
             end
         end
-        if ls2_name then break end
+    end
+
+    for _, pearl_name in ipairs(unmapped_pearls) do
+        if not ls1_name then
+            ls1_name = pearl_name
+        elseif not ls2_name and pearl_name:lower() ~= ls1_name:lower() then
+            ls2_name = pearl_name
+        end
     end
 
     return ls1_name, ls2_name
@@ -772,6 +823,21 @@ local function poll_socket()
     end
 end
 
+local function validate_send(is_tell, target, message)
+    local clean = tostring(message or ''):gsub('[%z\1-\31\127]', ''):gsub(';', ','):match('^%s*(.-)%s*$') or ''
+    if clean == '' or clean:sub(1, 1) == '/' then
+        return nil, nil, 'Blocked empty or slash-prefixed message'
+    end
+    if is_tell then
+        local clean_target = tostring(target or ''):match('^%s*(.-)%s*$') or ''
+        if #clean_target < 3 or #clean_target > 15 or not clean_target:match('^[A-Za-z]+$') then
+            return nil, nil, 'Invalid tell target: ' .. tostring(target)
+        end
+        return clean_target, clean, nil
+    end
+    return nil, clean, nil
+end
+
 local function process_chat_queue()
     if #chat_queue == 0 then
         return
@@ -788,16 +854,25 @@ local function process_chat_queue()
     end
 
     local item = table.remove(chat_queue, 1)
+    local clean_target, clean_msg, val_err = validate_send(item.is_tell, item.target, item.message)
+    if val_err then
+        if settings.debug then
+            print_error('validate_send blocked message: ' .. val_err)
+        end
+        return
+    end
+
     local cmd = nil
     if item.is_tell then
-        cmd = '/t ' .. tostring(item.target) .. ' ' .. item.message
+        cmd = '/t ' .. clean_target .. ' ' .. clean_msg
+        record_injected_chat('tell:' .. clean_target:lower() .. ':' .. clean_msg)
     else
         local ls1_name, ls2_name = get_equipped_linkshells()
         local target_ls = item.linkshell and item.linkshell:lower() or nil
         local use_ls2 = (target_ls and ls2_name and target_ls == ls2_name:lower())
         local prefix = use_ls2 and '/l2 ' or '/l '
-        cmd = prefix .. item.message
-        record_injected_chat(item.message)
+        cmd = prefix .. clean_msg
+        record_injected_chat(clean_msg)
     end
 
     windower.chat.input(cmd)
@@ -920,11 +995,45 @@ windower.register_event('chat message', function(message, sender, mode, gm)
     })
 end)
 
--- Catch own outgoing chat packets (0x0B5 = Linkshell speech)
+-- Track inventory ready (0x01D) and linkshell equip (0x0E0) packets
+windower.register_event('incoming chunk', function(id, data, modified, injected, blocked)
+    if id == 0x01D and data:byte(5) == 1 then
+        inventory_ready = true
+    elseif id == 0x0E0 then
+        local ls_slot = data:byte(5)
+        local bag_slot = data:byte(6)
+        local bag_id = data:byte(7)
+        local player = windower.ffxi.get_player()
+        if player and player.name and (ls_slot == 1 or ls_slot == 2) and bag_slot and bag_id then
+            set_char_slot_mapping(player.name, bag_id, bag_slot, ls_slot)
+            if settings.debug then
+                print_msg('Tracked LS' .. tostring(ls_slot) .. ' equip at bag ' .. tostring(bag_id) .. ':' .. tostring(bag_slot))
+            end
+        end
+    end
+end)
+
+local function is_duplicate_outgoing_packet(id, data)
+    local now = os.clock()
+    for k, ts in pairs(recent_outgoing_packets) do
+        if (now - ts) > packet_dedup_ttl then
+            recent_outgoing_packets[k] = nil
+        end
+    end
+    local key = tostring(id) .. ':' .. data
+    if recent_outgoing_packets[key] and (now - recent_outgoing_packets[key]) <= packet_dedup_ttl then
+        return true
+    end
+    recent_outgoing_packets[key] = now
+    return false
+end
+
+-- Catch own outgoing chat packets (0x0B5 = Linkshell speech, 0x0B6 = Tell)
 windower.register_event('outgoing chunk', function(id, data, modified, injected, blocked)
     if blocked or injected then return end
 
     if id == 0x0B5 then
+        if is_duplicate_outgoing_packet(id, data) then return end
         local ok, err = pcall(function()
             local p = packets.parse('outgoing', data)
             local mode = p['Mode'] or p['mode']
@@ -967,6 +1076,37 @@ windower.register_event('outgoing chunk', function(id, data, modified, injected,
         end)
         if not ok and settings.debug then
             print_error('0x0B5 error: ' .. tostring(err))
+        end
+    elseif id == 0x0B6 and settings.relay_tells then
+        if is_duplicate_outgoing_packet(id, data) then return end
+        local ok, err = pcall(function()
+            local p = packets.parse('outgoing', data)
+            local target = (p['Target Name'] or p['target_name'] or ''):gsub('%z', ''):match('^%s*(.-)%s*$')
+            local raw_msg = p['Message'] or p['message'] or ''
+            local clean_msg = raw_msg:gsub('%z', ''):match('^%s*(.-)%s*$')
+
+            if target and #target > 0 and clean_msg and #clean_msg > 0 then
+                if clean_msg.strip_format then
+                    clean_msg = clean_msg:strip_format()
+                end
+                if is_recent_injected_chat('tell:' .. target:lower() .. ':' .. clean_msg) then
+                    if settings.debug then
+                        print_msg('Suppressed 0x0B6 outgoing tell echo to ' .. target)
+                    end
+                    return
+                end
+                if settings.debug then
+                    print_msg('Outgoing 0x0B6 tell to ' .. target .. ': ' .. clean_msg)
+                end
+                send_payload({
+                    type = 'outgoing_tell',
+                    target = target,
+                    message = clean_msg
+                })
+            end
+        end)
+        if not ok and settings.debug then
+            print_error('0x0B6 error: ' .. tostring(err))
         end
     end
 end)
@@ -1103,8 +1243,15 @@ windower.register_event('load', function()
 end)
 
 windower.register_event('login', function(name)
+    inventory_ready = false
     config.reload(settings)
     try_connect()
+end)
+
+windower.register_event('zone change', function(new_id, old_id)
+    if new_id ~= old_id then
+        inventory_ready = false
+    end
 end)
 
 windower.register_event('logout', function()
