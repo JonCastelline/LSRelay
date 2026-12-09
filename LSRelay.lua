@@ -567,7 +567,7 @@ local function handle_incoming_server_message(line)
         return
     elseif data.type == 'auth_error' then
         print_error('Hub authentication failed: ' .. tostring(data.message or 'Invalid token'))
-        disconnect()
+        print_error('Run //lsr link to re-link your character and obtain a new token.')
         return
     elseif data.type == 'error' then
         print_error('Hub error: ' .. tostring(data.message or 'Unknown error'))
@@ -634,6 +634,14 @@ local function poll_socket()
     if conn_state == 'tls_handshake' then
         local ok, err = client:dohandshake()
         if ok then
+            if client.getpeercertificate then
+                local cert = client:getpeercertificate()
+                if cert and cert.validatename and not cert:validatename(settings.tcp_host) then
+                    print_error('TLS hostname verification failed for ' .. tostring(settings.tcp_host))
+                    disconnect()
+                    return
+                end
+            end
             if settings.use_websocket then
                 start_ws_handshake()
             else
