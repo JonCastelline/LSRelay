@@ -11,13 +11,16 @@ local res = require('resources')
 local extdata = require('extdata')
 local config = require('config')
 local socket = require('socket')
+local has_ssl, ssl = pcall(require, 'ssl')
 local bit = require('bit')
 
 -- Default addon configuration
 local defaults = {
     tcp_host = 'dads.homepokerleague.com',
-    tcp_port = 80,
+    tcp_port = 443,
     use_websocket = true,
+    use_tls = true,
+    client_tokens = {},
     relay_tells = true,
     relay_gm = true,
     gm_unload_addons = 'trust,react,cureplease,autoinvite',
@@ -388,6 +391,17 @@ local function disconnect()
     outgoing_queue = {}
 end
 
+local function get_client_token(player_name)
+    if not player_name or type(settings.client_tokens) ~= 'table' then
+        return nil
+    end
+    local tok = settings.client_tokens[player_name:lower()]
+    if type(tok) == 'string' and tok ~= '' then
+        return tok
+    end
+    return nil
+end
+
 local function on_connected()
     if not client then return end
     client:settimeout(0)
@@ -401,7 +415,9 @@ local function on_connected()
     send_payload({
         type = 'hello',
         player = player_name,
-        server = server_name
+        server = server_name,
+        version = _addon.version,
+        token = get_client_token(player_name)
     })
     flush_outgoing_queue()
 end
@@ -414,7 +430,7 @@ local function start_ws_handshake()
     end
     local ws_key = b64_encode(table.concat(raw_key))
     local host_hdr = settings.tcp_host
-    if settings.tcp_port ~= 80 then
+    if settings.tcp_port ~= 80 and settings.tcp_port ~= 443 then
         host_hdr = host_hdr .. ':' .. tostring(settings.tcp_port)
     end
     local req = table.concat({
@@ -441,6 +457,35 @@ local function start_ws_handshake()
     read_buffer = ""
 end
 
+local function start_tls_handshake()
+    if not client then return end
+    if not has_ssl or not ssl then
+        print_error('LuaSec (ssl) library not available; cannot connect with TLS.')
+        disconnect()
+        return
+    end
+    local ca_path = windower.addon_path .. 'cacert.pem'
+    local ssl_sock, wrap_err = ssl.wrap(client, {
+        mode = 'client',
+        protocol = 'any',
+        options = {'all', 'no_sslv2', 'no_sslv3', 'no_tlsv1'},
+        verify = 'peer',
+        cafile = ca_path,
+    })
+    if not ssl_sock then
+        print_error('TLS wrap failed: ' .. tostring(wrap_err))
+        disconnect()
+        return
+    end
+    if ssl_sock.sni then
+        pcall(function() ssl_sock:sni(settings.tcp_host) end)
+    end
+    ssl_sock:settimeout(0)
+    client = ssl_sock
+    conn_state = 'tls_handshake'
+    connect_started_at = os.clock()
+end
+
 local function try_connect()
     last_connect_attempt = os.clock()
 
@@ -456,7 +501,8 @@ local function try_connect()
     disconnect()
 
     if settings.debug then
-        print_msg('Connecting to Hub at ' .. settings.tcp_host .. ':' .. settings.tcp_port .. (settings.use_websocket and ' (WS)...' or ' (TCP)...'))
+        local proto = settings.use_websocket and (settings.use_tls and 'WSS' or 'WS') or (settings.use_tls and 'TLS' or 'TCP')
+        print_msg('Connecting to Hub at ' .. settings.tcp_host .. ':' .. settings.tcp_port .. ' (' .. proto .. ')...')
     end
     local sock, err = socket.tcp()
     if not sock then
@@ -471,7 +517,9 @@ local function try_connect()
     if res == 1 or conn_err == 'already connected' then
         client = sock
         connect_started_at = os.clock()
-        if settings.use_websocket then
+        if settings.use_tls then
+            start_tls_handshake()
+        elseif settings.use_websocket then
             start_ws_handshake()
         else
             on_connected()
@@ -502,6 +550,27 @@ local function handle_incoming_server_message(line)
     end
 
     if data.type == 'pong' then
+        return
+    end
+
+    if data.type == 'auth_token' then
+        local player = windower.ffxi.get_player()
+        local key = (data.player or (player and player.name) or ''):lower()
+        if key ~= '' and type(data.token) == 'string' and data.token ~= '' then
+            if type(settings.client_tokens) ~= 'table' then
+                settings.client_tokens = {}
+            end
+            settings.client_tokens[key] = data.token
+            config.save(settings)
+            print_msg('Authentication token saved for ' .. tostring(data.player or key) .. '.')
+        end
+        return
+    elseif data.type == 'auth_error' then
+        print_error('Hub authentication failed: ' .. tostring(data.message or 'Invalid token'))
+        disconnect()
+        return
+    elseif data.type == 'error' then
+        print_error('Hub error: ' .. tostring(data.message or 'Unknown error'))
         return
     end
 
@@ -546,7 +615,9 @@ local function poll_socket()
     if conn_state == 'connecting' then
         local _, writable = socket.select(nil, { client }, 0)
         if writable and #writable > 0 then
-            if settings.use_websocket then
+            if settings.use_tls then
+                start_tls_handshake()
+            elseif settings.use_websocket then
                 start_ws_handshake()
             else
                 on_connected()
@@ -555,6 +626,28 @@ local function poll_socket()
             if settings.debug then
                 print_error('Connection timed out.')
             end
+            disconnect()
+        end
+        return
+    end
+
+    if conn_state == 'tls_handshake' then
+        local ok, err = client:dohandshake()
+        if ok then
+            if settings.use_websocket then
+                start_ws_handshake()
+            else
+                on_connected()
+            end
+        elseif err == 'wantread' or err == 'wantwrite' or err == 'timeout' then
+            if (os.clock() - connect_started_at) >= 5.0 then
+                if settings.debug then
+                    print_error('TLS handshake timed out.')
+                end
+                disconnect()
+            end
+        else
+            print_error('TLS handshake failed: ' .. tostring(err))
             disconnect()
         end
         return
@@ -879,8 +972,12 @@ windower.register_event('addon command', function(command, ...)
         local player = windower.ffxi.get_player()
         local server_name = get_server_name()
         local ls1_name, ls2_name = get_equipped_linkshells()
+        local proto = settings.use_websocket and (settings.use_tls and 'WSS' or 'WS') or (settings.use_tls and 'TLS' or 'TCP')
+        local has_tok = player and player.name and get_client_token(player.name) ~= nil
         print_msg('Status:')
         print_msg('  Character: ' .. (player and player.name or 'Unknown'))
+        print_msg('  Hub: ' .. tostring(settings.tcp_host) .. ':' .. tostring(settings.tcp_port) .. ' (' .. proto .. ')')
+        print_msg('  Auth Token: ' .. (has_tok and 'Saved' or 'None (run //lsr link if linked)'))
         print_msg('  Linkshell 1 (/l): ' .. (ls1_name or 'None'))
         print_msg('  Linkshell 2 (/l2): ' .. (ls2_name or 'None'))
         print_msg('  ' .. (is_connected and 'Connected' or 'Disconnected'))
@@ -905,7 +1002,9 @@ windower.register_event('addon command', function(command, ...)
         send_payload({
             type = 'request_pair_code',
             player = player.name,
-            server = server_name
+            server = server_name,
+            version = _addon.version,
+            token = get_client_token(player.name)
         })
     elseif command == 'host' then
         local new_host = args[1]
@@ -934,6 +1033,14 @@ windower.register_event('addon command', function(command, ...)
         else settings.use_websocket = not settings.use_websocket end
         config.save(settings)
         print_msg('WebSocket mode: ' .. (settings.use_websocket and 'ON' or 'OFF') .. '. Reconnecting...')
+        try_connect()
+    elseif command == 'tls' then
+        local arg = args[1] and args[1]:lower()
+        if arg == 'on' then settings.use_tls = true
+        elseif arg == 'off' then settings.use_tls = false
+        else settings.use_tls = not settings.use_tls end
+        config.save(settings)
+        print_msg('TLS mode: ' .. (settings.use_tls and 'ON' or 'OFF') .. '. Reconnecting...')
         try_connect()
     elseif command == 'tells' then
         local arg = args[1] and args[1]:lower()
@@ -972,6 +1079,7 @@ windower.register_event('addon command', function(command, ...)
         print_msg('  //lsr status - View Hub connection status and settings')
         print_msg('  //lsr host <host> - Set Hub IP or domain')
         print_msg('  //lsr port <port> - Set Hub TCP port')
+        print_msg('  //lsr tls [on|off] - Toggle TLS (wss://) encryption')
         print_msg('  //lsr tells [on|off] - Toggle private tells relay to your Discord DM')
         print_msg('  //lsr gm [on|off] - Toggle high-priority GM alerts and safety protocol')
         print_msg('  //lsr gmunload <addons> - Comma-separated addons to unload on GM alert')
