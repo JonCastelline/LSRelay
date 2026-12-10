@@ -104,7 +104,7 @@ local function set_char_slot_mapping(player_name, bag_id, bag_slot, ls_slot)
         settings.linkshell_slots[char_key] = {}
     end
     local map = settings.linkshell_slots[char_key]
-    local target_key = tostring(bag_id) .. ':' .. tostring(bag_slot)
+    local target_key = 'b' .. tostring(bag_id) .. '_' .. tostring(bag_slot)
     for k, v in pairs(map) do
         if v == ls_slot and k ~= target_key then
             map[k] = nil
@@ -141,7 +141,7 @@ local function get_equipped_linkshells()
                 if it and it.id and (it.id >= 512 and it.id <= 528) and it.status == 19 then
                     local ok, parsed = pcall(extdata.decode, it)
                     if ok and parsed and parsed.name and #parsed.name > 0 then
-                        local mapped_slot = slot_map and slot_map[tostring(bag_id) .. ':' .. tostring(idx)] or nil
+                        local mapped_slot = slot_map and slot_map['b' .. tostring(bag_id) .. '_' .. tostring(idx)] or nil
                         if mapped_slot == 1 then
                             ls1_name = parsed.name
                         elseif mapped_slot == 2 then
